@@ -411,3 +411,21 @@ def test_evaluate_qrels_with_independent_cutoffs(catalog, tmp_path):
     rep = evaluate_qrels({"kw": kw_pipeline(catalog)}, {"q1": "LEGO creative bricks"}, qrels,
                          ks={"P": [1], "nDCG": [2, 3], "R": [3]}, out_dir=tmp_path, verbose=False)
     assert set(rep["summary"]["kw"]) == {"P@1", "AP@1", "nDCG@2", "nDCG@3", "R@3"}
+
+
+def test_summary_table_shows_every_configured_cutoff():
+    from mdsearch.eval.analysis import analyze_qrels, metric_columns
+
+    ks = {"P": [10], "nDCG": [10, 100], "R": [100, 1000]}
+    cols = metric_columns(ks)
+    assert cols == ["P@10", "nDCG@10", "nDCG@100", "R@100", "R@1000"]
+    assert metric_columns([5, 10]) == ["P@5", "P@10", "nDCG@5", "nDCG@10", "R@5", "R@10"]
+    assert metric_columns({"P": [5], "AP": [5], "nDCG": [5], "R": [5]})[1] == "AP@5"
+    rows = [{"method": m, "query_id": q, "n_candidates": 10, **{c: v for c in cols}}
+            for m, v in (("rerank", 0.5), ("hybrid_meta_predict_described", 0.6)) for q in ("q1", "q2")]
+    text = analyze_qrels(rows, k=100, ref="rerank", columns=cols)
+    head = text.splitlines()[1]
+    assert all(c in head for c in cols) and "nDCG@100: rerank - method" in head and "no rel@10" in head
+    assert "hybrid_meta_predict_described" in text and "-10.00" in text
+    with pytest.raises(SystemExit, match="check --k"):
+        analyze_qrels(rows, k=5, ref="rerank", columns=cols)

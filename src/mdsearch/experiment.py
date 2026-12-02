@@ -112,13 +112,14 @@ def fill_options(m: dict[str, Any]) -> tuple[bool, int | None]:
 
 
 def fill_max(cfg: dict[str, Any]) -> int | None:
-    """For the `_fill` LLM: None = only the preferred keys; N = other keys allowed, at most N in all."""
+    """For the metadata fill-in LLM step of the --min-filled-keys query filter: None = only the preferred keys;
+    N = other keys allowed, at most N in all."""
     other, n = fill_options(cfg["representation"].get("metadata") or {})
     return n if other else None
 
 
 def fill_keys(cfg: dict[str, Any]) -> list[str]:
-    """The metadata keys the product text carries (and the `_fill` LLM is asked to fill)."""
+    """The metadata keys the product text carries (and the --min-filled-keys LLM step is asked to fill)."""
     m = cfg["representation"].get("metadata") or {}
     return metadata_keys(m.get("fields") or [], int(m.get("category_levels") or 0))
 
@@ -153,7 +154,6 @@ def make_methods(
         tag_weight=tags.get("weight", 0.5),
         tag_kinds=_tag_kinds(tags.get("kinds")),
         meta=_meta_reps(rep, plain, catalog, wanted_meta),
-        fill_weight=float((ret.get("fill") or {}).get("weight", 0.3)),
-        fill_keys=fill_keys(cfg),
-        fill_max=fill_max(cfg),
+        gen_weight=float((ret.get("generation") or {}).get("weight", 0.3)),
+        gen_products=int((ret.get("generation") or {}).get("n_products", 5)),
     )

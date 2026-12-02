@@ -33,7 +33,7 @@ representation:
     fields: ["Brand", "Manufacturer", "Color", "Material", "Item model number", "Size", "Style", "Item Dimensions LxWxH", "Number of Items", "Unit Count", "Special Feature", "Included Components", "Shape", "Part Number", "Country of Origin", "Age Range (Description)", "Number of Pieces", "Item Form", "Language", "Manufacturer Part Number"]
     max_value_chars: 80
     position: before
-    other_keys: true        # add more metadata on top of the ones in `fields` such that the total metadata <= length of `fields`
+    other_keys: false        # add more metadata on top of the ones in `fields` such that the total metadata <= length of `fields`
 
 encoders:
   dense: nomic-ai/nomic-embed-text-v1
@@ -43,11 +43,12 @@ encoders:
   device: cuda
 
 retrieval:
-  rerank_depth: 1000
+  rerank_depth: 100
   rrf_k: 60
-  fill:
-    weight: 0.3
-  tags:                      # generated-tag methods: qam_tags (mode below), qam_tags_hard, qam_tags_soft
+  generation:
+    weight: 1.5
+    n_products: 10
+  tags:                      # generated-tag methods: rerank_hard, rerank_soft
     top_frac: 0.3
     weight: 0.5              # soft filter: z-scored tag similarity x this is added to the z-scored cross-encoder score
     kinds: null              # which tags a tag filter uses: null = all, a list of roles, or 'attributes'
@@ -56,11 +57,16 @@ retrieval:
 
 eval:
   mode: qrels                # human judgments from script 01; no LLM judge
-  methods: [keyword, keyword_meta, keyword_meta_fill, semantic, semantic_meta, semantic_meta_fill, rerank, rerank_meta, rerank_meta_fill, hybrid, hybrid_meta, hybrid_meta_fill]
+  methods: [
+    keyword, keyword_meta, 
+    semantic, semantic_meta, semantic_meta_predict, semantic_meta_explain, semantic_meta_predict_explain, semantic_meta_predict_described,
+    rerank, rerank_meta, rerank_meta_predict, rerank_meta_explain, rerank_meta_predict_explain, rerank_meta_predict_described,
+    hybrid, hybrid_meta, hybrid_meta_predict, hybrid_meta_explain, hybrid_meta_predict_explain, hybrid_meta_predict_described,
+  ]
   ks: 
     P: [10]
-    nDCG: [1000]
-    R: [1000]
+    nDCG: [10, 100]
+    R: [100, 1000]
   rel_threshold: 1
   out_dir: results/trec_product
 

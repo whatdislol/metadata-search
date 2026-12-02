@@ -20,6 +20,8 @@ from .query.parser import QueryParser
 from .query.tag_parser import TagParser
 from .query.schema import ParsedQuery
 from .rank.cross_encoder import Scorer
+from .rank.dense import DenseRetriever
+from .rank.fusion import HybridRetriever, rrf_from_scores
 
 
 class FirstStage(Protocol):
@@ -79,7 +81,7 @@ class SearchPipeline:
     reranker: Scorer | None = None
     rerank_depth: int = 100
     rerank_text: Callable[[Product], str] = field(default=lambda p: f"{p.title}. {p.description}")
-    fill_weight: float | None = None  # _fill methods: weight of the filled query metadata in the first stage
+    gen_weight: float | None = None  # _predict/_explain methods: weight of the generated texts in the first stage
     product_metadata: bool = False  # the product texts searched carry LLM-written metadata tags (_meta methods)
 
     def search(self, query: str, k: int = 10, parsed: ParsedQuery | None = None) -> SearchResult:
@@ -87,14 +89,43 @@ class SearchPipeline:
             parsed = self.parser.parse(query)
         return self._run(query, k, parsed)
 
-    def search_many(self, queries: Sequence[str], k: int = 10) -> list[SearchResult]:
-        """Parses all queries in parallel first (the slow, LLM-bound part), then searches."""
+    def search_many(self, queries: Sequence[str], k: int = 10, progress: bool = False) -> list[SearchResult]:
+        """Parses all queries in parallel first (the slow, LLM-bound part), then searches.
+        progress: show a per-query bar (with the cross-encoder pairs scored so far when it caches)."""
         parsed: list[ParsedQuery | None] = (
             list(self.parser.parse_many(list(queries))) if self.parser else [None] * len(queries)
         )
-        return [self._run(q, k, p) for q, p in zip(queries, parsed)]
+        pairs = list(zip(queries, parsed))
+        if not progress:
+            return [self._run(q, k, p) for q, p in pairs]
+        try:
+            from tqdm import tqdm
+        except ImportError:
+            return [self._run(q, k, p) for q, p in pairs]
+        out: list[SearchResult] = []
+        misses0 = getattr(self.reranker, "misses", None)
+        with tqdm(pairs, desc=self.name, unit="query") as bar:
+            for q, p in bar:
+                out.append(self._run(q, k, p))
+                if misses0 is not None:
+                    bar.set_postfix(new_ce_pairs=self.reranker.misses - misses0, refresh=False)
+        return out
 
     # ------------------------------------------------------------------ private
+
+    def _with_generated(self, stage, query: str, texts, mask: np.ndarray) -> np.ndarray:
+        """First-stage scores with the generated texts: z(query) + gen_weight x z(grade-weighted mean of the
+        texts' scores). In a hybrid only the dense part gets them (BM25 searches the query alone), then RRF."""
+        if isinstance(stage, HybridRetriever):
+            arrays = [
+                self._with_generated(s, query, texts, mask) if isinstance(s, DenseRetriever) else s.scores(query, mask)
+                for s in stage.sources
+            ]
+            return rrf_from_scores(arrays, stage.k, mask)
+        w = np.array([max(t.weight, 0.0) for t in texts], dtype=float)
+        sims = np.stack([stage.scores(t.text, mask) for t in texts])
+        mixed = (w[:, None] * sims).sum(axis=0) / w.sum() if w.sum() > 0 else sims.mean(axis=0)
+        return _zm(stage.scores(query, mask), mask) + self.gen_weight * _zm(mixed, mask)
 
     def _run(self, query: str, k: int, parsed: ParsedQuery | None) -> SearchResult:
         n = len(self.catalog)
@@ -115,36 +146,42 @@ class SearchPipeline:
             steps = (report.steps if report else []) + match.steps
             report = FilterReport(total=n, remaining=int(mask.sum()), steps=steps)
 
-        fill = self.fill_weight is not None and parsed is not None and bool(parsed.expansion)
-        if parsed is not None and parsed.expansion and not fill:
+        gen = self.gen_weight is not None and parsed is not None and bool(parsed.generated)
+        if parsed is not None and parsed.expansion:
             semantic_q = f"{semantic_q}. {parsed.expansion}"  # query expansion; reranker still sees `query`
         soft = boost is not None and self.tag_matcher.mode == "soft"
-        if fill:
-            # _fill: the query and its filled metadata are scored separately (z-scored over the pool) and
-            # added: z(query) + weight * z(metadata). weight 0 is the plain method; large = metadata decides.
-            raw = _zm(self.first_stage.scores(semantic_q, mask), mask) + self.fill_weight * _zm(
-                self.first_stage.scores(parsed.expansion, mask), mask
-            )
+        if gen:
+            raw = self._with_generated(self.first_stage, semantic_q, parsed.generated, mask)
         else:
             raw = self.first_stage.scores(semantic_q, mask)
         scores = np.where(mask, raw, -np.inf)
         # a soft filter reorders a candidate list, so without a second stage it still needs one longer than k
-        depth = self.rerank_depth if self.reranker is not None or soft else k
+        second = self.reranker is not None or soft
+        # the second stage (cross-encoder and/or soft tag blend) reorders only the top `rerank_depth`; when more
+        # than that is asked for (e.g. R@1000), the rest follow in first-stage order below them
+        depth = self.rerank_depth if second else k
         order = np.argsort(-scores, kind="stable")[: max(depth, k)]
         order = order[np.isfinite(scores[order])]
+        head, tail = (order[:depth], order[depth:]) if second else (order, order[:0])
 
-        if self.reranker is not None and len(order):
-            docs = [self.rerank_text(self.catalog.products[i]) for i in order]
+        if self.reranker is not None and len(head):
+            docs = [self.rerank_text(self.catalog.products[i]) for i in head]
             # the cross-encoder sees the FULL original query, as in the paper
             ranking = np.asarray(self.reranker.score(query, docs), dtype=float)
         else:
-            ranking = scores[order]  # the first stage decides the order
-        if soft and len(order):
+            ranking = scores[head]  # the first stage decides the order
+        if soft and len(head):
             # soft tag filter: blend the tag similarity into the score that decides the order
-            ranking = _z(ranking) + self.tag_matcher.weight * _z(boost[order])
-        if self.reranker is not None or soft:
+            ranking = _z(ranking) + self.tag_matcher.weight * _z(boost[head])
+        if second and len(head):
             resort = np.argsort(-ranking, kind="stable")
-            order, final = order[resort], ranking[resort]
+            head, final = head[resort], ranking[resort]
+            if len(tail):
+                # below every reranked product, keeping the first-stage gaps between the tail's products
+                tail_scores = final.min() - 1.0 - (scores[tail[0]] - scores[tail])
+                order, final = np.concatenate([head, tail]), np.concatenate([final, tail_scores])
+            else:
+                order = head
         else:
             final = ranking
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from typing import Any
 from pathlib import Path
 
 import numpy as np
@@ -247,14 +248,24 @@ def explain_parse_errors(per_query: list[dict], queries: list, ref: str, show: i
     return "\n".join([head] + lines[:show])
 
 
-def analyze_qrels(per_query: list[dict], k: int = 10, ref: str | None = None, metric: str = "nDCG",
-                  k_p: int | None = None, k_r: int | None = None) -> str:
-    """Per-method summary for qrels evaluations, plus a paired bootstrap against `ref`.
+def metric_columns(ks: Any) -> list[str]:
+    """The metric@k columns of the summary table, from eval.ks: P, (AP only when listed), nDCG, R, each at
+    every cutoff configured for it. A plain list of cutoffs gives P, nDCG and R at each."""
+    if isinstance(ks, dict):
+        order = [m for m in ("P", "AP", "nDCG", "R") if m in ks]
+        return [f"{m}@{k}" for m in order for k in ks[m]]
+    return [f"{m}@{k}" for m in ("P", "nDCG", "R") for k in ks]
 
-    `pool` is how many products were left after filtering (the whole pool for unfiltered methods), so
-    it shows how aggressive a hard filter was. "rel kept" is the average share of a query's relevant
-    products that survived the filter (100% = the filter removed no relevant product). "no relevant" counts queries with no relevant product
-    in the top k."""
+
+def analyze_qrels(per_query: list[dict], k: int = 10, ref: str | None = None, metric: str = "nDCG",
+                  columns: list[str] | None = None) -> str:
+    """Per-method summary for qrels evaluations, plus a paired bootstrap of `metric`@k against `ref`.
+
+    `columns`: the metric@k columns to show (default P@k, metric@k, R@k). `pool` is how many products were
+    left after filtering (the whole pool for unfiltered methods), so it shows how aggressive a hard filter
+    was. "rel kept" is the average share of a query's relevant products that survived the filter (100% = the
+    filter removed no relevant product). "no rel@k" counts queries with no relevant product in the top k of
+    the first P column."""
     by_method: dict[str, dict[str, dict]] = defaultdict(dict)
     for r in per_query:
         by_method[r["method"]][r["query_id"]] = r
@@ -262,22 +273,27 @@ def analyze_qrels(per_query: list[dict], k: int = 10, ref: str | None = None, me
     if not methods:
         return "no results"
     ref = ref if ref in by_method else methods[0]
-    pk, mk, rk = f"P@{k_p or k}", f"{metric}@{k}", f"R@{k_r or k}"
+    mk = f"{metric}@{k}"
+    cols = list(dict.fromkeys(columns or [f"P@{k}", mk, f"R@{k}"]))
     sample = next(iter(by_method[ref].values()))
-    for key in (pk, mk, rk):
+    avail = sorted(x for x in sample if "@" in x)
+    for key in cols + [mk]:
         if key not in sample:
-            avail = sorted(x for x in sample if "@" in x)
-            raise SystemExit(f"{key} not in the results; available: {avail}")
+            raise SystemExit(f"{key} not in the results (check --k and eval.ks); available: {avail}")
+    pk = next((c for c in cols if c.startswith("P@")), None)
     qids = sorted(set.intersection(*(set(by_method[m]) for m in methods)))
-    out = [f"== {len(qids)} queries, {metric} k={k}, reference = {ref}",
-           f"{'method':16s}{pk:>9s}{mk:>11s}{rk:>9s}{'no relevant':>13s}{'pool mean':>11s}{'pool median':>13s}{'rel kept':>10s}"
-           f"   {metric}({ref}) - {metric}(method)  [95% CI]   wins/losses"]
+    name_w = max(16, max(len(m) for m in methods) + 2)
+    widths = [max(9, len(c) + 2) for c in cols]
+    none_label = f"no rel@{pk.split('@')[1]}" if pk else ""
+    head = f"{'method':{name_w}s}" + "".join(f"{c:>{w}s}" for c, w in zip(cols, widths))
+    if pk:
+        head += f"{none_label:>{len(none_label) + 3}s}"
+    head += f"{'pool mean':>11s}{'pool median':>13s}{'rel kept':>10s}   {mk}: {ref} - method  [95% CI]   wins/losses"
+    out = [f"== {len(qids)} queries, comparison on {mk}, reference = {ref}", head]
     for m in methods:
         rows = [by_method[m][q] for q in qids]
-        p = np.mean([x[pk] for x in rows]) * 100
-        g = np.mean([x[mk] for x in rows]) * 100
-        rc = np.mean([x[rk] for x in rows]) * 100
-        none = sum(x[pk] == 0 for x in rows)
+        vals = "".join(f"{np.mean([x[c] for x in rows]) * 100:>{w - 1}.2f}%" for c, w in zip(cols, widths))
+        none = f"{sum(x[pk] == 0 for x in rows):>{len(none_label) + 3}d}" if pk else ""
         pools = np.array([x["n_candidates"] for x in rows], dtype=float)
         diff = np.array([by_method[ref][q][mk] - by_method[m][q][mk] for q in qids])
         if m == ref:
@@ -287,7 +303,25 @@ def analyze_qrels(per_query: list[dict], k: int = 10, ref: str | None = None, me
             cmp = f"{diff.mean() * 100:+6.2f}  [{lo * 100:+.2f}, {hi * 100:+.2f}]   {int((diff > 0).sum())}/{int((diff < 0).sum())}"
         kept = [x["rel_retained"] for x in rows if x.get("rel_retained") is not None]
         kept_s = f"{np.mean(kept) * 100:9.1f}%" if kept else f"{'-':>10s}"
-        out.append(f"{m:16s}{p:8.2f}%{g:10.2f}%{rc:8.2f}%{none:13d}{pools.mean():11.0f}{np.median(pools):13.0f}{kept_s}   {cmp}")
+        out.append(f"{m:{name_w}s}{vals}{none}{pools.mean():11.0f}{np.median(pools):13.0f}{kept_s}   {cmp}")
+    return "\n".join(out)
+
+
+def generated_report(per_query: list[dict], examples: int = 6) -> str:
+    """Examples of the texts the _predict / _explain methods generated (first such method per query)."""
+    by_method: dict[str, dict[str, list[dict]]] = defaultdict(dict)
+    for r in per_query:
+        g = (r.get("parsed") or {}).get("generated")
+        if g:
+            by_method[r["method"]].setdefault(r["query_id"], g)
+    if not by_method:
+        return ""
+    out = ["== generated texts (examples; [grade])"]
+    for m, by_q in by_method.items():
+        n = [len(v) for v in by_q.values()]
+        out.append(f"-- {m}: {len(by_q)} queries, {sum(n) / len(n):.1f} texts each")
+        for q in sorted(by_q)[:examples]:
+            out.append(f"  {q}: " + " | ".join(f"{t['text'][:80]} [{t.get('weight', 1):g}]" for t in by_q[q]))
     return "\n".join(out)
 
 
@@ -393,11 +427,9 @@ def run_analysis(
     meta = json.loads((d / "summary.json").read_text(encoding="utf-8")).get("meta", {})
     per_query = read_jsonl(d / "per_query.jsonl")
     if eval_mode(cfg) == "qrels":
-        ks = cfg["eval"]["ks"]
-        pick = lambda m: (lambda v: k if k in v else v[0])(tuple(ks[m]) if isinstance(ks, dict) and m in ks else ())
-        k_p = pick("P") if isinstance(ks, dict) and "P" in ks else None
-        k_r = pick("R") if isinstance(ks, dict) and "R" in ks else None
-        text = analyze_qrels(per_query, k, ref, k_p=k_p, k_r=k_r) + "\n\n" + tag_report(per_query, k, ref)
+        text = analyze_qrels(per_query, k, ref, columns=metric_columns(cfg["eval"]["ks"])) + "\n\n" + tag_report(per_query, k, ref)
+        gen_text = generated_report(per_query)
+        text += ("\n\n" + gen_text) if gen_text else ""
         eval_set = resolve_path(cfg["dataset"]["eval_set"])
         if eval_set.exists():
             by_group = group_report(per_query, EvalSet.load(eval_set).groups, k, ref)

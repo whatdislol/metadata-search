@@ -252,15 +252,18 @@ COMMON = lambda llm: dict(
 def test_method_names_are_a_base_method_plus_optional_preprocessing():
     from mdsearch.methods import parse_method as p
 
-    assert tuple(p("rerank")) == ("rerank", None, False, False, False) and tuple(p("keyword_expand")) == ("keyword", None, True, False, False)
-    assert tuple(p("rerank_hard")) == ("rerank", "filter", False, False, False)
-    assert tuple(p("hybrid_soft_expand")) == ("hybrid", "soft", True, False, False)
-    assert tuple(p("qam_soft")) == ("qam", "soft", False, False, False) and tuple(p("qam_soft_expand")) == ("qam", "soft", True, False, False)
-    assert tuple(p("semantic_hard_expand")) == ("semantic", "filter", True, False, False)
-    assert tuple(p("semantic_meta")) == ("semantic", None, False, True, False)
-    assert tuple(p("hybrid_meta_soft_expand")) == ("hybrid", "soft", True, True, False) and p("rerank_meta_hard").meta
-    assert tuple(p("rerank_meta_soft_fill")) == ("rerank", "soft", False, True, True)
-    for bad in ("qam_fill", "qam_soft_fill", "rerank_fill_expand", "rerank_expand_fill", "qam_expand_expand", "rerank_medium", "rerank_expand_hard", "qam_tags_hard", "hard", "rerank_hard_hard",
+    assert tuple(p("rerank")) == ("rerank", None, False, False, None) and tuple(p("keyword_expand")) == ("keyword", None, True, False, None)
+    assert tuple(p("rerank_hard")) == ("rerank", "filter", False, False, None)
+    assert tuple(p("hybrid_soft_expand")) == ("hybrid", "soft", True, False, None)
+    assert tuple(p("qam_soft")) == ("qam", "soft", False, False, None) and tuple(p("qam_soft_expand")) == ("qam", "soft", True, False, None)
+    assert tuple(p("semantic_hard_expand")) == ("semantic", "filter", True, False, None)
+    assert tuple(p("semantic_meta")) == ("semantic", None, False, True, None)
+    assert tuple(p("hybrid_meta_soft_expand")) == ("hybrid", "soft", True, True, None) and p("rerank_meta_hard").meta
+    assert tuple(p("rerank_meta_predict")) == ("rerank", None, False, True, "predict")
+    assert p("semantic_explain").gen == "explain" and p("rerank_predict_explain").gen == "predict_explain"
+    assert p("hybrid_meta_predict_described").gen == "predict_described"
+    for bad in ("rerank_fill", "semantic_meta_fill", "hybrid_soft_predict", "keyword_explain", "keyword_predict_described", "qam_predict",
+                "rerank_soft_predict", "rerank_hard_explain", "rerank_predict_expand", "rerank_explain_predict", "qam_expand_expand", "rerank_medium", "rerank_expand_hard", "qam_tags_hard", "hard", "rerank_hard_hard",
                 "qam_hard", "qam_hard_expand", "qam_meta", "qam_meta_soft", "rerank_hard_meta", "rerank_expand_meta"):
         assert p(bad) is None
 
@@ -279,10 +282,11 @@ def test_every_base_method_can_take_every_preprocessing_step(catalog):
     }))
     names = tuple(method_catalog())
     meta = MetaReps(TitleDescription(), TitleDescription(), TitleDescription())  # real tags come from the tag file
-    got = build_methods(catalog, only=names, meta=meta, fill_keys=["category", "brand"], **COMMON(llm))
+    got = build_methods(catalog, only=names, meta=meta, **COMMON(llm))
     assert list(got) == list(names) and len(names) == 76  # in the order asked for
     for n, pipe in got.items():
-        base, mode, expand, with_meta, fill = parse_method(n)
+        base, mode, expand, with_meta, gen = parse_method(n)
+        assert (pipe.gen_weight is not None) == (gen is not None)
         assert pipe.product_metadata == with_meta
         assert (pipe.tag_matcher.mode if pipe.tag_matcher else None) == mode
         assert (pipe.metadata_filter is not None) == (base == "qam")
@@ -433,8 +437,12 @@ def test_method_catalog_lists_every_valid_name_and_describes_it():
     assert describe_method("rerank")["filter"] == "none"
     assert describe_method("qam_soft")["filter"] == "hard on fixed fields + soft on tags (score boost)"
     assert describe_method("hybrid_soft_expand")["first_stage"] == "BM25 + dense (RRF) on your query + expansion"
+    assert describe_method("rerank_meta_predict")["first_stage"] == "dense on your query + predicted products"
+    assert describe_method("semantic_explain")["llm"] == "explanation"
     with pytest.raises(ValueError, match="Unknown method"):
         describe_method("qam_hard")
+    with pytest.raises(ValueError, match="_fill methods were removed"):
+        describe_method("rerank_fill")
 
 
 def test_fill_expansion_uses_the_product_metadata_keys(catalog):
@@ -454,29 +462,6 @@ def test_fill_expansion_uses_the_product_metadata_keys(catalog):
             seen.append(kw.get("system", "")); return super().complete(prompt, **kw)
     TagParser(Spy(reply(semantic_text="b")), fill_keys=keys).parse("lego")
     assert "category, brand, material" in seen[0]
-
-
-def test_fill_method_searches_query_plus_filled_metadata(catalog):
-    got = build_methods(catalog, only=("semantic_fill",), fill_keys=["category"],
-                        **COMMON(FakeLLM(reply(semantic_text="bricks", tags=[], metadata={"category": "Building Toys"}))))
-    r = got["semantic_fill"].search("lego bricks", k=3)
-    assert r.parsed.expansion == "Metadata: category=Building Toys" and r.hits
-    from mdsearch.runlog import describe_filtering, filtering_label
-    assert filtering_label(describe_filtering(got["semantic_fill"])) == "none; metadata fill-in (weight 0.3)"
-    seen: list[str] = []
-    stage = got["semantic_fill"].first_stage
-    orig = stage.scores
-    stage.scores = lambda q, mask=None: (seen.append(q), orig(q, mask))[1]
-    got["semantic_fill"].search("lego bricks", k=3)
-    assert seen == ["lego bricks", "Metadata: category=Building Toys"]  # scored separately, not concatenated
-    base = build_methods(catalog, only=("semantic",), **COMMON(None))["semantic"].search("lego bricks", k=5)
-    zero = build_methods(catalog, only=("semantic_fill",), fill_keys=["category"], fill_weight=0.0,
-                         **COMMON(FakeLLM(reply(semantic_text="b", tags=[], metadata={"category": "Building Toys"}))))
-    assert [h.id for h in zero["semantic_fill"].search("lego bricks", k=5).hits] == [h.id for h in base.hits]  # weight 0 = plain
-    with pytest.raises(ValueError, match="_fill methods need"):
-        build_methods(catalog, only=("semantic_fill",), **COMMON(FakeLLM(reply(semantic_text="b"))))
-    with pytest.raises(ValueError, match="rerank_fill"):
-        build_methods(catalog, only=("qam_fill",), **COMMON(FakeLLM(reply(semantic_text="b"))))
 
 
 def test_queries_can_be_kept_by_how_many_metadata_keys_were_filled():
@@ -511,3 +496,97 @@ def test_fill_can_add_other_keys_with_preferred_ones_first():
     assert "at most 3 keys in total" in seen[0] and "Prefer these keys" in seen[0]
     assert TagParser(llm, fill_keys=keys).parse("plaid lego").expansion == "Metadata: category=Toys; brand=LEGO"
     assert "ONLY these keys" in seen[1]
+
+
+def _gen_llm(products=None, explanation=""):
+    return FakeLLM(lambda prompt, system, schema: json.dumps({"products": products or [], "explanation": explanation}))
+
+
+def test_generation_parser_reads_graded_products_and_explanations():
+    from mdsearch.query.generate import GenParser, build_prompt
+
+    prods = [{"name": " office  chair ", "grade": 3, "explanation": "Adjustable seat."},
+             {"name": "lamp", "grade": "2"}, {"name": "Office chair", "grade": 1}, {"name": "knife", "grade": 9},
+             {"name": "", "grade": 3}]
+    p = GenParser(_gen_llm(prods, "A desk setup."), "predict", n_products=3).parse("home office")
+    assert [(t.text, t.weight) for t in p.generated] == [("office chair", 3.0), ("lamp", 2.0), ("knife", 3.0)]  # dupes gone, grades clipped
+    pd = GenParser(_gen_llm(prods, "ignored"), "predict_described").parse("home office")
+    assert pd.generated[0].text == "office chair. Adjustable seat." and pd.generated[1].text == "lamp"
+    assert len(pd.generated) == 3  # products only: no separate explanation
+    both = GenParser(_gen_llm(prods, "A desk setup."), "predict_explain", n_products=2).parse("home office")
+    assert [(t.text, t.weight) for t in both.generated] == [("office chair", 3.0), ("lamp", 2.0), ("A desk setup.", 5.0)]  # half each
+    alone = GenParser(_gen_llm([], "A desk setup."), "predict_explain").parse("x")
+    assert [(t.text, t.weight) for t in alone.generated] == [("A desk setup.", 1.0)]
+    ex = GenParser(_gen_llm(prods, " A  desk setup. "), "explain").parse_many(["home office"])[0]
+    assert [(t.text, t.weight) for t in ex.generated] == [("A desk setup.", 1.0)]
+    assert '"grade": 3' in build_prompt("predict", "q") and "explanation" in build_prompt("explain", "q")
+    assert '"explanation"' in build_prompt("predict_explain", "q") and '"grade"' in build_prompt("predict_explain", "q")
+    assert "complete home office makeover" in build_prompt("predict_described", "q", 4) and "List 4 products" in build_prompt("predict", "q", 4)
+    with pytest.raises(ValueError):
+        GenParser(_gen_llm(), "fill")
+
+
+def test_generated_texts_are_scored_separately_and_weighted_by_grade(catalog):
+    from mdsearch.runlog import describe_filtering, filtering_label
+
+    prods = [{"name": "soft rattle", "grade": 3}, {"name": "racing car", "grade": 1}]
+
+    def pipe(name, weight, products=prods):
+        return build_methods(catalog, only=(name,), gen_weight=weight, **COMMON(_gen_llm(products)))[name]
+
+    seen = []
+    p = pipe("semantic_predict", 0.3)
+    orig = p.first_stage.scores
+    p.first_stage.scores = lambda q, mask=None: (seen.append(q), orig(q, mask))[1]
+    p.search("baby toy", k=3)
+    assert seen == ["soft rattle", "racing car", "baby toy"]  # each generated text, then the query itself
+    assert filtering_label(describe_filtering(p)) == "none; generated predict (weight 0.3)"
+    base = build_methods(catalog, only=("semantic",), **COMMON(None))["semantic"].search("baby toy", k=5)
+    assert [h.id for h in pipe("semantic_predict", 0.0).search("baby toy", k=5).hits] == [h.id for h in base.hits]
+    assert pipe("semantic_predict", 100.0).search("baby toy", k=5).hits[0].id == "d"  # the grade-3 rattle wins
+    flipped = [{"name": "soft rattle", "grade": 1}, {"name": "racing car", "grade": 3}]
+    assert pipe("semantic_predict", 100.0, flipped).search("baby toy", k=5).hits[0].id != "d"  # grades matter
+    assert pipe("rerank_predict_explain", 0.3).search("baby toy", k=3).hits  # the cross-encoder still reranks
+    empty = pipe("rerank_explain", 0.3, [])  # nothing generated: plain search
+    assert empty.search("baby toy", k=3).hits
+
+
+def test_hybrid_gets_the_generated_texts_in_its_dense_part_only(catalog):
+    prods = [{"name": "soft rattle", "grade": 3}]
+    seen = []
+
+    def spy(stage, tag):
+        orig = stage.scores
+        stage.scores = lambda q, mask=None: (seen.append((tag, q)), orig(q, mask))[1]
+
+    p = build_methods(catalog, only=("hybrid_predict",), gen_weight=0.3, **COMMON(_gen_llm(prods)))["hybrid_predict"]
+    bm25, dense = p.first_stage.sources
+    spy(bm25, "bm25"), spy(dense, "dense")
+    assert p.search("baby toy", k=3).hits
+    assert ("bm25", "baby toy") in seen and ("bm25", "soft rattle") not in seen  # BM25 searches the query alone
+    assert ("dense", "soft rattle") in seen and ("dense", "baby toy") in seen
+    strong = build_methods(catalog, only=("hybrid_predict",), gen_weight=100.0, **COMMON(_gen_llm(prods)))
+    plain = build_methods(catalog, only=("hybrid",), **COMMON(None))["hybrid"]
+    rank = lambda hits: [h.id for h in hits].index("d")
+    # BM25 finds nothing for this query, so the dense part decides: the predicted rattle moves product d up
+    assert rank(strong["hybrid_predict"].search("qqq", k=5).hits) < rank(plain.search("qqq", k=5).hits)
+
+
+def test_cross_encoder_reranks_only_the_top_depth_and_the_rest_keep_first_stage_order(catalog):
+    class Reverse(FakeScorer):  # prefers whatever the first stage ranked lowest
+        def __init__(self):
+            self.pairs = 0
+
+        def score(self, q, docs):
+            self.pairs += len(docs)
+            return [float(i) for i in range(len(docs))]
+
+    dense = make_dense(catalog)
+    first = [h.id for h in SearchPipeline("d", catalog, dense).search("lego bricks", k=5).hits]
+    ce = Reverse()
+    hits = SearchPipeline("r", catalog, dense, reranker=ce, rerank_depth=2).search("lego bricks", k=5).hits
+    assert ce.pairs == 2  # only the top rerank_depth go to the cross-encoder, even with k = 5
+    assert [h.id for h in hits] == [first[1], first[0]] + first[2:]  # top 2 reordered, the rest as before
+    assert all(a.score >= b.score for a, b in zip(hits, hits[1:])) and hits[1].score > hits[2].score  # tail below the reranked
+    same = SearchPipeline("r", catalog, dense, reranker=Reverse(), rerank_depth=5).search("lego bricks", k=3).hits
+    assert [h.id for h in same] == first[::-1][:3]  # depth >= k: everything reranked, as before

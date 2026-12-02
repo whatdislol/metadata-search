@@ -96,7 +96,7 @@ def evaluate_qrels(
     for name, pipe in methods.items():
         t0 = time.time()
         log(f"searching {len(texts)} queries with {name} ...")
-        results[name] = pipe.search_many(texts, k=kmax)
+        results[name] = pipe.search_many(texts, k=kmax, progress=verbose)
         log(f"  {name} done in {time.time() - t0:.0f}s")
 
     summary: dict[str, Any] = {}

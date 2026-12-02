@@ -47,9 +47,10 @@ def results_dir(cfg: Mapping[str, Any], style: str = "specific", out_suffix: str
 
 
 def select_by_fill(queries: Mapping[str, str], parser: Any, min_keys: int) -> tuple[dict[str, str], dict[str, int]]:
-    """Keeps the queries for which the `_fill` LLM filled at least `min_keys` metadata keys.
+    """Keeps the queries for which the metadata fill-in LLM step filled at least `min_keys` metadata keys.
 
-    `parser` is the TagParser the `_fill` methods use (same prompt, so its replies are cached and shared).
+    `parser` is a TagParser with fill_keys (the prompt the removed `_fill` methods used, so their cached
+    replies are reused).
     Returns (kept queries, {query_id: keys filled} for every query)."""
     from ..query.tag_parser import filled_count
 

@@ -10,7 +10,8 @@ How relevance is obtained depends on eval.mode in the config:
 
 --methods defaults to eval.methods of the config. Results go to the config's eval.out_dir (add
 --out-suffix to keep earlier results); --min-filled-keys N (or eval.min_filled_keys) evaluates every method
-on only the queries whose `_fill` metadata has at least N keys filled; summary.json lists the filter type of every method under
+on only the queries for which the LLM can fill at least N metadata keys (same prompt and cached replies as
+the removed _fill methods); summary.json lists the filter type of every method under
 meta.filtering (hard / soft / none). The printed output is also saved under results/runs/.
 """
 

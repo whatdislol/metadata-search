@@ -51,6 +51,13 @@ class Tag(BaseModel):
         return "_".join(str(v).lower().split()) if v is not None else ""
 
 
+class WeightedText(BaseModel):
+    """A text the LLM wrote for a query (a predicted product, an explanation) and how much it counts."""
+
+    text: str
+    weight: float = 1.0  # predicted products: the LLM's grade (3 = what the query asks for, 1 = loose match)
+
+
 class ParsedQuery(BaseModel):
     semantic_text: str = Field(
         description="What the product is and the qualities wanted, with filter terms removed"
@@ -59,6 +66,8 @@ class ParsedQuery(BaseModel):
     tags: list[Tag] = Field(default_factory=list)  # filled by TagParser; empty for fixed-tag QAM
     # LLM-written expansion of the query (synonyms, product type, typical features); only when requested
     expansion: str = ""
+    # LLM-written texts searched next to the query (_predict, _explain, _predict_explain methods)
+    generated: list[WeightedText] = Field(default_factory=list)
 
     @field_validator("filters", mode="before")
     @classmethod
