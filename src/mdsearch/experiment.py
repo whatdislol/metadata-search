@@ -147,6 +147,7 @@ def make_methods(
         bm25_rep=plain["bm25"],
         rerank_rep=plain["rerank"],
         rerank_depth=ret.get("rerank_depth", 100),
+        rerank_blend=float(ret.get("rerank_blend", 0.0)),
         rrf_k=ret.get("rrf_k", 60),
         embedding_cache=resolve_path(enc["embedding_cache"]) if enc.get("embedding_cache") else None,
         only=only,

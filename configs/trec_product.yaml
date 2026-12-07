@@ -44,6 +44,7 @@ encoders:
 
 retrieval:
   rerank_depth: 100
+  rerank_blend: 1.0
   rrf_k: 60
   generation:
     weight: 1.5

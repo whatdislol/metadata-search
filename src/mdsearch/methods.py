@@ -48,8 +48,9 @@ META_BASES = ("keyword", "semantic", "rerank", "hybrid")  # bases that can searc
 #   _predict_described  predicted products, each with its own description
 #                     These generated texts are scored SEPARATELY by the dense encoder and added to the query:
 #                     z(query) + retrieval.generation.weight * z(grade-weighted mean similarity of the texts).
-#                     They change the dense first stage of semantic, rerank (which candidates the cross-encoder
-#                     gets) and hybrid (its dense ranking; BM25 still searches the query alone). The
+#                     They change the dense ranking of semantic, and of hybrid and rerank (whose first stage is
+#                     hybrid; BM25 still searches the query alone). For rerank that changes which candidates the
+#                     cross-encoder gets. The
 #                     cross-encoder still sees only the original query. No tag filter.
 #
 #   Examples: rerank_meta, hybrid_meta_soft_expand, keyword_expand, qam_soft.
@@ -111,7 +112,7 @@ def method_catalog() -> list[str]:
 _GEN_LABEL = {"predict": "predicted products", "explain": "explanation",
               "predict_explain": "predicted products + explanation",
               "predict_described": "predicted products with descriptions"}
-_FIRST_STAGE = {"keyword": "BM25", "semantic": "dense", "rerank": "dense", "hybrid": "BM25 + dense (RRF)", "qam": "dense"}
+_FIRST_STAGE = {"keyword": "BM25", "semantic": "dense", "rerank": "BM25 + dense (RRF)", "hybrid": "BM25 + dense (RRF)", "qam": "dense"}
 
 
 def describe_method(name: str) -> dict[str, str]:
@@ -186,6 +187,7 @@ def build_methods(
     bm25_rep: DocRepresentation,
     rerank_rep: DocRepresentation,
     rerank_depth: int = 100,
+    rerank_blend: float = 0.0,
     rrf_k: int = 60,
     embedding_cache: str | Path | None = None,
     only: tuple[str, ...] | None = None,
@@ -217,7 +219,8 @@ def build_methods(
     bm25 = BM25Retriever(ids, catalog.texts(bm25_rep))
     dense = DenseRetriever.build(ids, catalog.texts(dense_rep), encoder, embedding_cache)
     hybrid = HybridRetriever([bm25, dense], k=rrf_k)
-    first_stage = {"keyword": bm25, "semantic": dense, "rerank": dense, "hybrid": hybrid, "qam": dense}
+    # rerank: the cross-encoder reorders hybrid's candidates (BM25 + dense, RRF); qam keeps the paper's dense stage
+    first_stage = {"keyword": bm25, "semantic": dense, "rerank": hybrid, "hybrid": hybrid, "qam": dense}
     reranked = {"rerank", "qam"}  # the others have no second stage
 
     stages_meta: dict[str, object] | None = None
@@ -227,11 +230,9 @@ def build_methods(
         dense_m = dense if meta.dense is dense_rep else DenseRetriever.build(
             ids, catalog.texts(meta.dense), encoder, meta_cache_path(embedding_cache)
         )
+        hybrid_m = HybridRetriever([bm25_m, dense_m], k=rrf_k)
         stages_meta = {
-            "dense": dense_m, "first": {
-                "keyword": bm25_m, "semantic": dense_m, "rerank": dense_m,
-                "hybrid": HybridRetriever([bm25_m, dense_m], k=rrf_k),
-            },
+            "dense": dense_m, "first": {"keyword": bm25_m, "semantic": dense_m, "rerank": hybrid_m, "hybrid": hybrid_m},
         }
 
     methods: dict[str, SearchPipeline] = {}
@@ -261,6 +262,7 @@ def build_methods(
             name, catalog=catalog, first_stage=stage,  # type: ignore[arg-type]
             reranker=scorer if base in reranked else None,
             rerank_depth=rerank_depth, rerank_text=rerank_text, product_metadata=with_meta,
+            rerank_blend=rerank_blend if base == "rerank" else 0.0,
             gen_weight=gen_weight if gen else None, **parts,
         )
     return methods

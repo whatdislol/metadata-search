@@ -437,7 +437,7 @@ def test_method_catalog_lists_every_valid_name_and_describes_it():
     assert describe_method("rerank")["filter"] == "none"
     assert describe_method("qam_soft")["filter"] == "hard on fixed fields + soft on tags (score boost)"
     assert describe_method("hybrid_soft_expand")["first_stage"] == "BM25 + dense (RRF) on your query + expansion"
-    assert describe_method("rerank_meta_predict")["first_stage"] == "dense on your query + predicted products"
+    assert describe_method("rerank_meta_predict")["first_stage"] == "BM25 + dense (RRF) on your query + predicted products"
     assert describe_method("semantic_explain")["llm"] == "explanation"
     with pytest.raises(ValueError, match="Unknown method"):
         describe_method("qam_hard")
@@ -590,3 +590,30 @@ def test_cross_encoder_reranks_only_the_top_depth_and_the_rest_keep_first_stage_
     assert all(a.score >= b.score for a, b in zip(hits, hits[1:])) and hits[1].score > hits[2].score  # tail below the reranked
     same = SearchPipeline("r", catalog, dense, reranker=Reverse(), rerank_depth=5).search("lego bricks", k=3).hits
     assert [h.id for h in same] == first[::-1][:3]  # depth >= k: everything reranked, as before
+
+
+def test_rerank_reorders_hybrid_candidates_and_can_blend_the_first_stage(catalog):
+    from mdsearch.methods import describe_method
+    from mdsearch.rank.fusion import HybridRetriever
+
+    got = build_methods(catalog, only=("rerank", "qam"), **COMMON(FakeLLM(reply(semantic_text="x"))))
+    assert isinstance(got["rerank"].first_stage, HybridRetriever)  # BM25 + dense candidates
+    assert not isinstance(got["qam"].first_stage, HybridRetriever)  # qam keeps the dense first stage
+    assert describe_method("rerank")["first_stage"].startswith("BM25 + dense (RRF)")
+
+    class Reverse(FakeScorer):
+        def score(self, q, docs):
+            return [float(i) for i in range(len(docs))]
+
+    stage = got["rerank"].first_stage
+    first = [h.id for h in SearchPipeline("h", catalog, stage).search("lego bricks", k=5).hits]
+    ce_only = SearchPipeline("r", catalog, stage, reranker=Reverse(), rerank_depth=5).search("lego bricks", k=5).hits
+    assert [h.id for h in ce_only] == first[::-1]
+    dense = make_dense(catalog)  # its top 3 scores for this query are distinct (RRF scores can tie)
+    d_first = [h.id for h in SearchPipeline("d", catalog, dense).search("lego bricks", k=5).hits]
+    kept = SearchPipeline("r", catalog, dense, reranker=Reverse(), rerank_depth=5, rerank_blend=100.0)
+    assert [h.id for h in kept.search("lego bricks", k=5).hits][:3] == d_first[:3]  # a big blend keeps the first-stage order
+    alone = SearchPipeline("r", catalog, dense, reranker=Reverse(), rerank_depth=5).search("lego bricks", k=5).hits
+    assert [h.id for h in alone][:3] != d_first[:3]  # without the blend the cross-encoder decides
+    blend = build_methods(catalog, only=("rerank", "semantic"), rerank_blend=0.7, **COMMON(None))
+    assert blend["rerank"].rerank_blend == 0.7 and blend["semantic"].rerank_blend == 0.0

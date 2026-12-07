@@ -80,6 +80,8 @@ class SearchPipeline:
     tag_matcher: TagMatcher | None = None  # matches LLM-generated free-form tags by text
     reranker: Scorer | None = None
     rerank_depth: int = 100
+    # final score = z(cross-encoder) + rerank_blend x z(first-stage score) over the reranked candidates (0 = CE alone)
+    rerank_blend: float = 0.0
     rerank_text: Callable[[Product], str] = field(default=lambda p: f"{p.title}. {p.description}")
     gen_weight: float | None = None  # _predict/_explain methods: weight of the generated texts in the first stage
     product_metadata: bool = False  # the product texts searched carry LLM-written metadata tags (_meta methods)
@@ -168,6 +170,8 @@ class SearchPipeline:
             docs = [self.rerank_text(self.catalog.products[i]) for i in head]
             # the cross-encoder sees the FULL original query, as in the paper
             ranking = np.asarray(self.reranker.score(query, docs), dtype=float)
+            if self.rerank_blend:
+                ranking = _z(ranking) + self.rerank_blend * _z(scores[head])
         else:
             ranking = scores[head]  # the first stage decides the order
         if soft and len(head):
